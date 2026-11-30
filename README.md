@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/sppant/ticket-triage/actions/workflows/ci.yml/badge.svg)](https://github.com/sppant/ticket-triage/actions/workflows/ci.yml)
 
-A support-ticket triage service. `POST /triage` takes a ticket and returns a category, a priority and a draft reply grounded in the three most relevant help-center articles (retrieval-augmented generation with a local embedding model and no vector database). A router sends tickets that contain personal data (email, phone, card-like number) to a free local open-weight model via Ollama, and everything else to a hosted Claude model when `ANTHROPIC_API_KEY` is set (otherwise to the local model). Model output is validated with Zod, retried once, then fails with a 502. The repo also has a Next.js UI, an evaluation harness (including retrieval hit rate), OpenTelemetry tracing with structured logs, and a read-only MCP server that searches the knowledge base. Everything runs on a laptop; nothing is deployed.
+A support-ticket triage service. `POST /triage` takes a ticket and returns a category, a priority and a draft reply grounded in the three most relevant help-center articles (retrieval-augmented generation with a local embedding model and no vector database). A router sends tickets that contain personal data (email, phone, card-like number) to a free local open-weight model via Ollama, and everything else to a hosted Claude model when `ANTHROPIC_API_KEY` is set (otherwise to the local model). Model output is validated with Zod, retried once, then fails with a 502. The repo also has a Next.js UI, an evaluation harness (including retrieval hit rate), OpenTelemetry tracing with structured logs, a read-only MCP server (knowledge-base search and the audit log), and a **live review desk** where two reviewers check the AI's draft replies together in real time. Everything runs on a laptop; nothing is deployed.
 
 |                                          |                                        |
 | ---------------------------------------- | -------------------------------------- |
@@ -59,6 +59,20 @@ curl -s localhost:3001/triage -H 'content-type: application/json' -d '{
 ```
 
 `provider` and `route_reason` let the UI show why a model was chosen; `sources` are the titles of the retrieved articles that were given to the model, and `retrieval` is `embedding` or `keyword` (see below). Invalid input returns 400; invalid model output after one retry, or a provider failure, returns 502. OpenAPI: Swagger UI at `/docs`, JSON at `/docs-json`.
+
+Other endpoints (used by the review desk):
+
+| Endpoint                                  | What it does                                                                                                                                                                                                                       |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /triage/stream`                     | Same body as `POST /triage`. Streams the draft reply as Server-Sent Events: `meta`, then `token`s, then `done` (or `error`). Closing the connection stops the model. `POST /triage` is unchanged.                                  |
+| `GET /review/tickets`                     | The review queue: `{tickets: [{id, subject, body, category, priority, draft, status, version, updatedAt}]}`.                                                                                                                       |
+| `GET /audit?ticketId=&limit=`             | Audit log of human decisions, newest first (`limit` 1-500, default 200): `{events: [{id, at, reviewer, ticketId, subject, action, before, after}]}`.                                                                               |
+| WebSocket `ws://localhost:3001/review/ws` | Presence, live edits, approve/reject and audit events. JSON frames with a `type`; see [`specs/acceptance-criteria.md`](specs/acceptance-criteria.md) (AC-D, AC-C, AC-X) for the messages. Frames over 16 KiB close the connection. |
+
+```bash
+curl -N localhost:3001/triage/stream -H 'content-type: application/json' \
+  -d '{"subject":"Charged twice","body":"I was billed twice. Please refund one payment."}'
+```
 
 ## How the router decides
 
@@ -154,13 +168,60 @@ ANTHROPIC_API_KEY=sk-ant-... npm run eval       # also the hosted model
 OLLAMA_MODEL=llama3.2:1b npm run eval           # another local model (pull it first)
 ```
 
+## Live review desk
+
+`/review` in the web UI is where people check the AI's draft replies. The queue is on the left (seeded with the four example tickets, each `pending`, `approved` or `rejected`), the selected ticket and its editable draft in the middle, and who is online plus the audit log on the right.
+
+|                                              |                                            |
+| -------------------------------------------- | ------------------------------------------ |
+| ![Review desk, light](docs/review-light.png) | ![Review desk, dark](docs/review-dark.png) |
+
+_Screenshots: two reviewers, Ada and Grace, with the API on the fake provider (so the streamed text is the fake provider's canned reply, not a model's). Ada has saved an edit and approved the first ticket, and has just streamed a new draft for the fourth; Grace is editing the second._
+
+**Try it with two windows**
+
+```bash
+npm run build
+TRIAGE_PROVIDER=fake FAKE_STREAM_DELAY_MS=100 npm start   # API on :3001; leave both variables out to use Ollama
+npm run dev --prefix web                                  # web on :3000 (second terminal)
+```
+
+Open <http://localhost:3000/review> in two browser windows that do not share storage (for example one normal and one private window), enter a different name in each, then:
+
+1. Both windows list each other under **Online**, and the queue shows who is viewing which ticket.
+2. Edit the draft in one window and press **Save edit**: the other window shows the new text, version and an audit entry at once, without a reload.
+3. Start typing in both windows on the same ticket, save in one, then save in the other. The second save is refused and a dialog offers **Take their version** or **Keep my text**.
+4. **Approve** or **Reject** in one window: the status changes in the other immediately, and the ticket is locked.
+5. **Write a new draft** streams a reply into the page with a **Stop** button; **Use this draft** copies it into the editor.
+
+**How it behaves**
+
+- **Streaming.** The reply is streamed over SSE from `POST /triage/stream` using the same router as `/triage` (a ticket with personal data is streamed by the local model, never the hosted one). Ollama is read in its streaming mode, the fake provider yields its reply word by word (deterministic, so tests are stable; `FAKE_STREAM_DELAY_MS` adds a pause per word), and the hosted provider reads `text_delta` events. The streaming prompt asks for plain reply text, not the JSON object `/triage` uses, so the streamed reply and the `/triage` reply can differ. The UI handles Stop, an `error` event, HTTP errors and a connection that ends without `done`; in each case the text received so far stays on screen.
+- **Versions and conflicts.** Every ticket has a `version`. Edit, approve and reject carry the version the reviewer saw; if it is not the current one the server answers `conflict` with the current ticket and changes nothing (the check is a compare-and-set in the repository, so two simultaneous requests cannot both win). Approved and rejected tickets are final.
+- **Optimistic updates.** Save, approve and reject show on screen immediately. The logic is a pure reducer plus a small client class (`web/src/lib/review/`), not component state: confirmed server state with pending actions laid on top, so a refusal or a timeout simply removes the pending action. The reviewer gets a message saying why, and a conflict opens the dialog. If the socket drops, pending actions are undone, the page shows "Reconnecting", retries with backoff, and starts from a fresh snapshot.
+- **"Live edits" means saved edits.** Keystrokes are not broadcast; other reviewers see an edit when it is saved, and see that someone is _editing_ (unsaved changes) in the presence list.
+- **Reviewer name.** Entered on first visit and kept in the browser's `localStorage`. **This is not authentication.** Nothing checks who you are and anyone can pick any name, including one that is already online. The server records the name given when the connection joined.
+- **Audit log.** Every successful edit, approve and reject is recorded with reviewer, ticket, time and, for edits, the text before and after. Refused and no-op requests are not recorded. It is shown in the side panel, returned by `GET /audit`, and readable through the MCP tool `list_audit_events`.
+- **Safety.** Every WebSocket frame is parsed and validated (type, field types, name 1-40 characters with control and invisible characters stripped, draft 1-5,000 characters, integer version); malformed frames get an `error` reply and change nothing; frames over 16 KiB close the connection. The client validates server frames too. Names and drafts are rendered as text by React, never as HTML.
+- **Accessibility.** Streamed text is in a box marked `aria-busy` while it grows; a separate polite live region says only "Writing a new draft" and "New draft ready, N words" (and errors), so screen readers are not read every token. Presence changes (someone joined or left) are announced politely; moving between tickets is not. Status is always an icon plus text. The conflict dialog is a native modal `<dialog>` (focus trapped, focus restored on close; Escape does not dismiss it, so a choice is required). The whole flow is covered by a keyboard-only Playwright test, and axe-core (WCAG 2 A/AA) runs on the page and on every review story in light and dark. Automated checks catch only part of what matters: I did not test with a screen reader.
+- **Tracing.** `triage.stream` (provider, model, first-token ms, token count, outcome), `review.socket.message` (message type, outcome) and `review.action` (action, outcome, ticket id), in the same style as the existing spans. No span or log carries a draft, a ticket text or a reviewer name; a test checks this with sentinel strings.
+
+**What is not done**
+
+- **No authentication or authorisation.** Anyone who can reach the API can join, edit, approve and reject under any name, and read the audit log. The socket does not check the `Origin` header.
+- **In-memory storage only.** The queue and the audit log live in the API process behind small `ReviewRepository` / `AuditRepository` interfaces, so a database could replace them later, but none exists: a restart resets everything (the audit log also keeps only the latest 1,000 events).
+- **One server instance.** Presence and broadcasts live in the memory of one process; two API instances would not see each other's reviewers.
+- **No live streaming test against real models.** Ollama streaming is tested with a mocked `fetch` (including a JSON line split across chunks and abort), and the hosted model's streaming with a mocked client. I did not run either against a real model: Ollama was not available on the machine where this was built, and no `ANTHROPIC_API_KEY` was available. The browser tests use the fake provider, so they prove that tokens render progressively, not that any real model streams well.
+- **No time-to-first-token measurement.** The only first-token figure in the UI under the fake provider is its own artificial delay, which says nothing about a model; I did not measure a real one.
+- No locking while someone is typing (conflicts are found when saving), no way to reopen a decided ticket, no rate limiting beyond the frame size limit, and the queue is a fixed seed (nothing creates tickets).
+
 ## Observability
 
-Each request produces a `triage.request` span with a child `model.call` span carrying `llm.provider`, `llm.model`, `llm.latency_ms` and, when the provider reports them, `llm.input_tokens` / `llm.output_tokens`. Spans go to the console by default and to OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Logs are JSON (pino). Ticket content is never logged or put on spans; a test asserts this with a sentinel string.
+Each request produces a `triage.request` span with a child `model.call` span carrying `llm.provider`, `llm.model`, `llm.latency_ms` and, when the provider reports them, `llm.input_tokens` / `llm.output_tokens`. The live review desk adds `triage.stream`, `review.socket.message` and `review.action` spans (see above). Spans go to the console by default and to OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Logs are JSON (pino). Ticket content is never logged or put on spans; a test asserts this with a sentinel string.
 
 ## MCP server
 
-A read-only stdio MCP server in [`mcp/`](mcp/README.md) with one tool, `search_knowledge_base(query)`, which uses the same retrieval as the API (embeddings from local Ollama, keyword fallback) and returns the top 3 help-center articles and the retrieval mode.
+A read-only stdio MCP server in [`mcp/`](mcp/README.md) with two tools. `search_knowledge_base(query)` uses the same retrieval as the API (embeddings from local Ollama, keyword fallback) and returns the top 3 help-center articles and the retrieval mode. `list_audit_events(ticket_id?, limit?)` returns the review desk's audit log; because that log lives in the running API's memory, the tool makes one `GET /audit` to `TRIAGE_API_URL` (default `http://localhost:3001`) and returns an error result if the API is not running. Neither tool writes anything.
 
 ```json
 {
@@ -179,26 +240,28 @@ Or with Claude Code: `claude mcp add ticket-triage -- /absolute/path/to/ticket-t
 
 ```
 specs/          actors, use cases, features, acceptance criteria (tests cite AC-ids)
-src/            NestJS API: triage/, router/, pii/, providers/, retrieval/, observability/
-test/           e2e test of POST /triage with the fake provider
+src/            NestJS API: triage/, review/ (queue, WebSocket gateway, audit), router/, pii/, providers/, retrieval/, observability/
+test/           e2e tests of POST /triage and POST /triage/stream with the fake provider
 kb/             help-center articles (Markdown) used for retrieval
 eval/           dataset.jsonl (with expected article), runner, metrics, report
 mcp/            MCP server and its README
-web/            Next.js UI, Storybook stories, Playwright test
-docs/           how-it-was-built.md, screenshots
+web/            Next.js UI (triage page, /review desk), Storybook stories, Vitest unit tests, Playwright tests
+docs/           how-it-was-built.md, screenshots (triage and review desk)
 ```
 
 ## Tests
 
 ```bash
-npm run lint && npm run typecheck && npm test      # API, eval, MCP (131 tests, no network or model needed)
+npm run lint && npm run typecheck && npm test      # API, eval, MCP (202 tests, no network or model needed)
 npm run test:cov                                   # coverage
-cd web && npm ci && npm run lint && npm run typecheck && npm run build
-cd web && npx playwright install chromium && npm run test:e2e   # starts the API with the fake provider and the web app
-cd web && npm run storybook                        # component stories
+cd web && npm ci && npm run lint && npm run typecheck && npm test && npm run build   # web: lint, types, 42 unit tests, build
+cd web && npx playwright install chromium && npm run test:e2e   # 19 browser tests; starts the API (fake provider), the web app and Storybook
+cd web && npm run storybook                        # component stories (with the a11y panel)
 ```
 
-CI (`.github/workflows/ci.yml`) runs install, lint, typecheck, test and build for the API, and install, lint, typecheck and build for the web app. The Playwright test is not part of CI.
+The unit tests cover the gateway over real sockets, the conflict logic and the in-memory repositories, the audit log, the SSE endpoint (including client disconnect and a provider that fails midway), the Ollama and Anthropic streaming adapters (mocked), and, in the web app, the optimistic-update store and the socket client (apply, confirm, rollback on refusal, rollback on timeout, remote update during a pending action, reconnect). The Playwright tests use two browser contexts for the review desk: presence, a saved edit appearing in the other window, a conflict resolved both ways, an approval shown live, a keyboard-only run, an optimistic edit rolled back after a refusal (using Playwright's WebSocket interception), a dropped socket, progressive rendering of the stream, Stop, error and dropped-connection states, and axe on the page and on every `Review/` story in light and dark. The review tests change the one in-memory queue, so they run in order in one worker and the Playwright config always starts a fresh API.
+
+CI (`.github/workflows/ci.yml`) runs install, lint, typecheck, test and build for the API; install, lint, typecheck, unit tests and build for the web app; and, in a third job, the Playwright suite.
 
 ## More
 
