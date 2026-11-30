@@ -49,10 +49,10 @@ Vocabulary: **PII** = personal data as defined in AC-P*. **Local** = Ollama prov
 
 ## MCP server (F10)
 
-- **AC-M1** The server speaks MCP over stdio and lists exactly one tool, `search_knowledge_base`, with a `query` string parameter.
+- **AC-M1** The server speaks MCP over stdio and lists exactly two tools, both read-only (`readOnlyHint`): `search_knowledge_base` with a `query` string parameter, and `list_audit_events` (see AC-T6).
 - **AC-M2** The tool uses the same retrieval as the API and returns at most 3 articles ranked by relevance, each with `id`, `title` and `text`, plus the `retrieval` mode used (`embedding` or `keyword`).
 - **AC-M3** A query with no relevant article returns an empty list, not an error (keyword mode); an empty query returns an error result.
-- **AC-M4** The server is read-only: it never writes files. Its only network access is the local Ollama embedding endpoint; if that is unreachable it falls back to keyword search.
+- **AC-M4** The server is read-only: it never writes files. Its only network access is the local Ollama embedding endpoint (if that is unreachable it falls back to keyword search) and one HTTP `GET` to the API's `/audit` made by `mcp/audit-client.ts`, which sends no body and no method other than GET. No other file in `mcp/` uses the network.
 
 ## Retrieval (F17-F20)
 
@@ -64,6 +64,57 @@ Vocabulary: **PII** = personal data as defined in AC-P*. **Local** = Ollama prov
 - **AC-K6** The title and text of the retrieved articles are included in the prompt sent to the model, before the ticket.
 - **AC-K7** The response has `sources` (titles of the retrieved articles, best first, at most 3) and `retrieval` (`"embedding"` or `"keyword"`). When the fake provider is selected, retrieval uses keyword search.
 - **AC-K8** Ticket text is embedded only by the local model, never sent to a hosted service for retrieval, and is not logged.
+
+## Streaming reply (F22-F24)
+
+- **AC-S1** `POST /triage/stream` with a valid `{subject, body}` answers `200` with `content-type: text/event-stream` and these events in order: one `meta` (`provider`, `model`, `route_reason`, `sources`, `retrieval`), one or more `token` (`text`), then one `done` (`text` = all tokens joined, `latency_ms`, `first_token_ms`). An invalid body returns `400` JSON, not a stream.
+- **AC-S2** With the fake provider the tokens are deterministic: the same ticket gives the same list of tokens, and they join to the same reply text every time.
+- **AC-S3** The router decides the provider as for `POST /triage` (AC-R1..R5): a ticket with personal data is never streamed from the hosted model.
+- **AC-S4** If the provider fails before or during the stream, the stream ends with one `error` event (`message`, no ticket text) and no `done`.
+- **AC-S5** If the client closes the connection, the provider's stream is aborted and no more tokens are produced.
+- **AC-S6** The Ollama provider streams with `stream: true`, reads newline-delimited JSON, yields each non-empty `message.content`, handles a JSON line split across network chunks, and aborts the request on abort. The Anthropic provider yields `text_delta` events. Both are tested with mocks only.
+- **AC-S7** `POST /triage` is unchanged (AC-A1..A4 still hold).
+- **AC-S8** The UI shows the reply growing as tokens arrive, a Stop button that aborts the request and keeps the text received so far, an error message when an `error` event arrives, and a "connection lost" message when the stream ends without `done`.
+
+## Review queue and collaboration (F25-F29, F34)
+
+Messages are JSON text frames on `ws://<api>/review/ws`, each an object with a `type`. Client to server: `join {name}`, `view {ticketId|null, editing}`, `edit {requestId, ticketId, baseVersion, draft}`, `approve {requestId, ticketId, baseVersion}`, `reject {requestId, ticketId, baseVersion}`. Server to client: `snapshot {you, tickets, presence}`, `presence {presence}`, `ticket {ticket}`, `audit {event}`, `ack {requestId, ok, ticket | code, message, current}`, `error {code, message}`.
+
+- **AC-D1** `GET /review/tickets` returns the queue: each ticket has `id`, `subject`, `body`, `category`, `priority`, `draft`, `status` (`pending|approved|rejected`), `version` (integer, starts at 1), `updatedAt`. It is seeded with the four example tickets of the web UI, all `pending`, version 1.
+- **AC-D2** Tickets and audit events are stored behind `ReviewRepository` and `AuditRepository` interfaces with in-memory implementations; the services depend only on the interfaces.
+- **AC-D3** The first message of a connection must be a valid `join`; the name is trimmed, 1-40 characters, no control characters. Until then every other message gets `error {code: "not_joined"}`. After `join` the client receives a `snapshot`, and everyone else a `presence` update.
+- **AC-D4** `view` updates the sender's presence entry (`ticketId`, `editing`). Presence lists one entry per connection: `{id, name, ticketId, editing}`. Closing a connection removes its entry and broadcasts `presence`.
+- **AC-D5** `edit` with `baseVersion` equal to the ticket's version on a `pending` ticket replaces the draft, increments `version`, sets `updatedAt`, answers the sender `ack ok` with the new ticket, and broadcasts `ticket` to every joined client.
+- **AC-C1** `edit`, `approve` or `reject` with a `baseVersion` different from the current version is refused: `ack {ok: false, code: "conflict", current: <ticket>}`; nothing changes, nothing is broadcast, nothing is audited.
+- **AC-C2** `approve` and `reject` on a `pending` ticket with the right version set the status, increment `version`, ack and broadcast as in AC-D5. On an `approved` or `rejected` ticket, `edit`, `approve` and `reject` are refused with `code: "locked"`.
+- **AC-C3** An unknown `ticketId` is refused with `code: "not_found"`.
+- **AC-C4** Two requests for the same ticket and version are applied one after the other: exactly one succeeds and the other gets `conflict`.
+- **AC-C5** An `edit` whose draft equals the current draft changes nothing and acks `ok` with the unchanged ticket (no version change, no audit event).
+- **AC-X1** A frame that is not valid JSON, is not an object, has an unknown `type`, or whose fields fail validation (draft longer than 5,000 characters or empty after trim, non-integer version, missing id, name outside 1-40 characters) is answered with `error {code: "invalid_message"}`; the connection stays open and no state changes. A frame larger than 16 KiB closes the connection (ws `maxPayload`).
+- **AC-X2** Names and drafts are rendered as text, never as HTML, in the UI. Control characters are stripped from names on the server.
+- **AC-W10** The `/review` page asks for a display name on first visit (stored in the browser, with a visible note that it is not a sign-in). A name is required; the page is unusable until it is given.
+- **AC-W11** The page shows a queue (left), the selected ticket and its draft (middle), and presence and audit (side). Each queue row shows the subject and a status badge with an icon and text.
+- **AC-W12** Presence bar: lists who is online and which ticket each is viewing; a change is announced in a polite live region.
+- **AC-W13** Approve, Save edit and Reject update the screen immediately (optimistic) and are confirmed by the server's `ack`. If the ack is a refusal, the screen returns to the state before the action and says why.
+- **AC-W14** On `conflict` the screen shows a dialog that names the other change, shows their version and the reviewer's own text, and offers "Take their version" (discard own text) and "Keep my text" (re-save own text against the current version). The dialog is keyboard-operable and returns focus when closed.
+- **AC-W15** The optimistic-update logic is in a store that is tested without a browser: apply, confirm, rollback on refusal, rollback on timeout, remote update arriving while an action is pending, reconnect.
+- **AC-W16** The whole review flow (queue, edit, save, approve, reject, resolve conflict, stop stream) works with the keyboard only, with visible focus.
+- **AC-W17** If the socket drops, the page shows "Reconnecting" and retries with backoff; actions are disabled until the connection is back; a fresh `snapshot` replaces local state.
+
+## Audit log (F30, F31)
+
+- **AC-T1** Every successful `edit`, `approve` and `reject` appends one event `{id, at, reviewer, ticketId, subject, action, before, after}`. For `edit`, `before` and `after` are the draft texts; for `approve` and `reject` they are the statuses. The reviewer is the name given at `join` on that connection, not a field of the message.
+- **AC-T2** Refused or no-op requests (conflict, locked, not found, invalid, unchanged draft) append nothing.
+- **AC-T3** `GET /audit` returns `{events: [...]}`, newest first, at most 200 by default; `?ticketId=` filters; `?limit=` (1-500) caps. A bad `limit` returns `400`.
+- **AC-T4** Each event is also broadcast as `audit` to joined clients, and the UI audit panel shows it (reviewer, action, ticket, time, and before/after for edits).
+- **AC-T5** The in-memory audit log keeps the most recent 1,000 events.
+- **AC-T6** The MCP tool `list_audit_events` takes optional `ticket_id` and `limit`, calls `GET /audit`, returns the events as JSON, is annotated `readOnlyHint`, and returns an error result (not a crash) if the API is unreachable.
+
+## Observability of the live review desk (F33)
+
+- **AC-O5** `POST /triage/stream` produces a span `triage.stream` with `llm.provider`, `llm.model`, `stream.first_token_ms`, `stream.tokens` and `stream.outcome` (`done|error|aborted`).
+- **AC-O6** Each handled socket message produces `review.socket.message` with `ws.message_type` and `ws.outcome` (`ok|invalid|refused`), and each edit, approve or reject produces `review.action` with `review.action`, `review.outcome` (`ok|conflict|locked|not_found|unchanged`) and `review.ticket_id`.
+- **AC-O7** No span attribute or log line contains a draft, a ticket subject or body, or a reviewer name (sentinel test).
 
 ## Observability (F11, F12)
 
@@ -83,6 +134,7 @@ Vocabulary: **PII** = personal data as defined in AC-P*. **Local** = Ollama prov
 - **AC-W7** All interactive elements are reachable and operable by keyboard and show a visible focus state. The layout has no horizontal scroll at 360 px width.
 - **AC-W8** Badge, Card, Button and Input components each have a Storybook story.
 - **AC-W9** A Playwright test submits an example ticket against the API running with the fake provider and asserts the result card renders.
+- **AC-W18** Components of the review desk (queue, ticket panel, presence bar, conflict dialog, audit panel, streamed reply) each have Storybook stories in light and dark, and an automated axe check of those stories passes.
 
 ## Repository (F16)
 
@@ -91,3 +143,5 @@ Vocabulary: **PII** = personal data as defined in AC-P*. **Local** = Ollama prov
 - **AC-Q3** CI runs install, lint, typecheck, test and the web build on push and pull request.
 - **AC-Q4** `.env.example` lists every environment variable the code reads; `.env` is gitignored.
 - **AC-Q5** The repository contains no Dockerfile or compose file.
+- **AC-Q6** CI also runs the web unit tests and the Playwright tests (two browser contexts for the review desk, axe checks of `/review` and of the new stories in light and dark).
+- **AC-Q7** The Playwright tests prove, with two browser contexts: presence appears in both windows, a saved edit shows in the other window without a reload, a conflict is shown and both ways of resolving it work, and the streamed reply renders progressively (more than one intermediate text is observed).
