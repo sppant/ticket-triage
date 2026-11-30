@@ -3,6 +3,7 @@ import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { AddressInfo } from 'node:net';
 import { AppModule } from '../src/app.module';
+import { createReviewWsAdapter } from '../src/review/ws-adapter';
 import type { ModelProvider } from '../src/contracts';
 import { FAKE_PROVIDER, HOSTED_PROVIDER, LOCAL_PROVIDER } from '../src/triage/triage.module';
 
@@ -26,11 +27,11 @@ async function start(
   overrides: Partial<Record<symbol, unknown>> = {},
 ): Promise<{ app: INestApplication; url: string }> {
   let builder = Test.createTestingModule({ imports: [AppModule] });
-  for (const [token, value] of Object.entries(overrides)) (void token, void value);
   for (const token of Object.getOwnPropertySymbols(overrides)) {
     builder = builder.overrideProvider(token).useValue(overrides[token]);
   }
   const app = (await builder.compile()).createNestApplication();
+  app.useWebSocketAdapter(createReviewWsAdapter(app));
   await app.listen(0);
   const { port } = app.getHttpServer().address() as AddressInfo;
   return { app, url: `http://127.0.0.1:${port}` };
@@ -166,12 +167,12 @@ describe('POST /triage/stream failure and routing paths (e2e)', () => {
       await sawStart;
       await reader?.read();
       controller.abort();
-      await expect(
-        Promise.race([
-          sawAbort.then(() => 'aborted'),
-          new Promise((r) => setTimeout(() => r('timeout'), 3000)),
-        ]),
-      ).resolves.toBe('aborted');
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<string>((r) => (timer = setTimeout(() => r('timeout'), 3000)));
+      await expect(Promise.race([sawAbort.then(() => 'aborted'), timeout])).resolves.toBe(
+        'aborted',
+      );
+      clearTimeout(timer);
     } finally {
       await app.close();
       delete process.env.TRIAGE_PROVIDER;

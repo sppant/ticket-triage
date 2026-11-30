@@ -112,7 +112,10 @@ describe('OllamaProvider.stream (AC-S6)', () => {
       Promise.resolve(streamOf(['{"message":{"content":"a"}}\n'], cancel, true)),
     );
     const controller = new AbortController();
-    for await (const _piece of provider().stream(req, controller.signal)) break;
+    for await (const piece of provider().stream(req, controller.signal)) {
+      expect(piece).toBe('a');
+      break;
+    }
     const init = (spy.mock.calls[0] as [string, RequestInit])[1];
     expect(init.signal).toBeInstanceOf(AbortSignal);
     controller.abort();

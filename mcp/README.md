@@ -3,13 +3,18 @@
 A small [Model Context Protocol](https://modelcontextprotocol.io) server that lets an MCP
 client (Claude Code, Claude Desktop, ...) search the help-center articles in `kb/`.
 
-It exposes one tool:
+It exposes two read-only tools:
 
-| Tool                    | Input                          | Output                                                                                                                |
-| ----------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `search_knowledge_base` | `{ "query": "<plain words>" }` | JSON text: `{ "retrieval": "embedding" \| "keyword", "results": [{ "id", "title", "text" }] }` with at most 3 results |
+| Tool                    | Input                                       | Output                                                                                                                    |
+| ----------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `search_knowledge_base` | `{ "query": "<plain words>" }`              | JSON text: `{ "retrieval": "embedding" \| "keyword", "results": [{ "id", "title", "text" }] }` with at most 3 results     |
+| `list_audit_events`     | `{ "ticket_id"?: string, "limit"?: 1-500 }` | JSON text: `{ "events": [{ "id", "at", "reviewer", "ticketId", "subject", "action", "before", "after" }] }`, newest first |
 
-It uses the same retrieval as the API. At startup it embeds the articles with the local Ollama
+`list_audit_events` reads the human decisions recorded by the live review desk. The audit log lives
+in the memory of the running API, so the tool makes one HTTP `GET /audit` to `TRIAGE_API_URL`
+(default `http://localhost:3001`). If the API is not running the tool returns an error result.
+
+`search_knowledge_base` uses the same retrieval as the API. At startup it embeds the articles with the local Ollama
 embedding model (`EMBEDDING_MODEL`, default `nomic-embed-text`, at `OLLAMA_BASE_URL`) and ranks
 articles by cosine similarity (`"retrieval": "embedding"`). If Ollama or the model is not
 available it falls back to keyword search (`"retrieval": "keyword"`): the query is split into
@@ -17,8 +22,9 @@ lowercase words (one-letter words and common stop-words dropped) and an article 
 per distinct word found as a whole word in its title or text. A query with no relevant article
 returns an empty `results` list; an empty query returns an MCP error result.
 
-The server is read-only: it never writes files, and its only network access is the local Ollama
-embedding endpoint. It speaks MCP over stdio, so stdout carries only protocol messages;
+The server is read-only: it never writes files. Its network access is the local Ollama embedding
+endpoint and the single `GET /audit` described above (`mcp/audit-client.ts`, which sends no body
+and no other HTTP method; a test checks this). It speaks MCP over stdio, so stdout carries only protocol messages;
 diagnostics go to stderr.
 
 ## Run
