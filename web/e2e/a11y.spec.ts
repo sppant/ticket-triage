@@ -39,6 +39,8 @@ for (const theme of ['light', 'dark'] as const) {
 }
 
 test('axe: every Review/ story, in light and dark', async ({ page, request }) => {
+  // One page load per story and theme against Storybook's dev server, which is slow on a cold CI runner.
+  test.setTimeout(300_000);
   const index = (await (await request.get(`${STORYBOOK}/index.json`)).json()) as {
     entries: Record<string, { id: string; title: string; type: string }>;
   };
