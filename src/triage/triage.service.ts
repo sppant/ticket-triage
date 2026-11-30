@@ -1,9 +1,9 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
-import type { Ticket, TriageResponse } from '../contracts';
+import type { StreamEvent, Ticket, TriageResponse } from '../contracts';
 import { Telemetry } from '../observability/telemetry';
 import { KnowledgeBase } from '../retrieval/retriever';
 import { Router } from '../router/router';
-import { InvalidModelOutputError, runTriage, type TriageRun } from './run-triage';
+import { InvalidModelOutputError, buildReplyPrompt, runTriage, type TriageRun } from './run-triage';
 
 @Injectable()
 export class TriageService {
@@ -59,4 +59,76 @@ export class TriageService {
       };
     });
   }
+
+  /**
+   * Streams a draft reply for the ticket (AC-S1). Events go to `emit` in order: meta, token..., then
+   * done or error. Aborting `signal` (client left, Stop pressed) ends it quietly with no done. The span
+   * records timing and counts only, never ticket or reply text (AC-O5, AC-O7).
+   */
+  stream(ticket: Ticket, signal: AbortSignal, emit: (event: StreamEvent) => void): Promise<void> {
+    return this.telemetry.span('triage.stream', {}, async (span) => {
+      const { provider, reason } = this.router.decide(ticket);
+      span.setAttributes({ 'llm.provider': provider.id, 'llm.model': provider.model });
+      const started = performance.now();
+      let tokens = 0;
+      let firstTokenMs = 0;
+      let text = '';
+      const finish = (outcome: 'done' | 'error' | 'aborted'): void =>
+        span.setAttributes({
+          'stream.outcome': outcome,
+          'stream.tokens': tokens,
+          'stream.first_token_ms': firstTokenMs,
+        });
+      try {
+        const retrieved = await this.knowledge.retrieve(`${ticket.subject}\n${ticket.body}`);
+        if (signal.aborted) return finish('aborted');
+        emit({
+          event: 'meta',
+          data: {
+            provider: provider.id,
+            model: provider.model,
+            route_reason: reason,
+            sources: retrieved.articles.map((a) => a.title),
+            retrieval: retrieved.mode,
+          },
+        });
+        const request = buildReplyPrompt(ticket, retrieved.articles);
+        const pieces = provider.stream
+          ? provider.stream(request, signal)
+          : singlePiece(provider.complete(request));
+        for await (const piece of pieces) {
+          if (signal.aborted) return finish('aborted');
+          if (!piece) continue;
+          if (tokens === 0) firstTokenMs = Math.round(performance.now() - started);
+          tokens += 1;
+          text += piece;
+          emit({ event: 'token', data: { text: piece } });
+        }
+        if (signal.aborted) return finish('aborted');
+        if (!text.trim()) throw new Error('The model returned an empty reply');
+        emit({
+          event: 'done',
+          data: {
+            text,
+            latency_ms: Math.round(performance.now() - started),
+            first_token_ms: firstTokenMs,
+          },
+        });
+        finish('done');
+      } catch (err) {
+        if (signal.aborted) return finish('aborted');
+        // Log only the error class and provider: never ticket content.
+        this.logger.warn(
+          `stream failed provider=${provider.id} error=${err instanceof Error ? err.name : 'unknown'}`,
+        );
+        span.setAttributes({ 'error.type': err instanceof Error ? err.name : 'UnknownError' });
+        emit({ event: 'error', data: { message: 'The model provider failed' } });
+        finish('error');
+      }
+    });
+  }
+}
+
+async function* singlePiece(result: Promise<{ text: string }>): AsyncIterable<string> {
+  yield (await result).text;
 }

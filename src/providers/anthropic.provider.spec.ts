@@ -43,3 +43,35 @@ describe('AnthropicProvider (mocked client; never run against the real API)', ()
     expect((err as Error).message).not.toContain('SENTINEL');
   });
 });
+
+describe('AnthropicProvider.stream (mocked client; never run against the real API)', () => {
+  async function* events(): AsyncIterable<unknown> {
+    yield { type: 'message_start' };
+    yield { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } };
+    yield { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'x' } };
+    yield { type: 'content_block_delta', delta: { type: 'text_delta', text: 'lo' } };
+    yield { type: 'message_stop' };
+  }
+
+  it('asks for a stream and yields only text deltas', async () => {
+    const create = jest.fn().mockResolvedValue(events());
+    const p = new AnthropicProvider({ apiKey: 'k', client: client(create) });
+    const controller = new AbortController();
+    const out: string[] = [];
+    for await (const piece of p.stream({ system: 'SYS', user: 'USER' }, controller.signal)) {
+      out.push(piece);
+    }
+    expect(out).toEqual(['Hel', 'lo']);
+    expect(create.mock.calls[0][0]).toMatchObject({ stream: true, thinking: { type: 'disabled' } });
+    expect(create.mock.calls[0][1]).toEqual({ signal: controller.signal });
+  });
+
+  it('throws without ticket text when the client fails', async () => {
+    const create = jest.fn().mockRejectedValue(new Error('boom SENTINEL'));
+    const p = new AnthropicProvider({ apiKey: 'k', client: client(create) });
+    const err = await (async () => {
+      for await (const _piece of p.stream({ system: 's', user: 'SENTINEL' })) void _piece;
+    })().catch((e: Error) => e);
+    expect((err as Error).message).not.toContain('SENTINEL');
+  });
+});

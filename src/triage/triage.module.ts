@@ -35,7 +35,12 @@ export const FAKE_PROVIDER = Symbol('FAKE_PROVIDER');
     },
     {
       provide: FAKE_PROVIDER,
-      useFactory: () => (loadConfig().triageProvider === 'fake' ? new FakeProvider() : undefined),
+      useFactory: () => {
+        const c = loadConfig();
+        return c.triageProvider === 'fake'
+          ? new FakeProvider({ streamDelayMs: c.fakeStreamDelayMs })
+          : undefined;
+      },
     },
     {
       provide: Router,

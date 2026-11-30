@@ -46,6 +46,21 @@ export function buildPrompt(ticket: Ticket, context: readonly KbArticle[] = []):
   };
 }
 
+export const REPLY_SYSTEM_PROMPT = `You write the draft reply to a customer support ticket.
+Write a short, polite reply of two to four sentences. Write only the reply text: no JSON, no subject line, no preamble.
+If help-center articles are provided, use them only as background: point the customer to the relevant steps and do not invent policies that are not in the articles. If none apply, reply generally.`;
+
+/** Prompt for the streamed reply (AC-S1): plain text instead of the JSON object of `buildPrompt`. */
+export function buildReplyPrompt(
+  ticket: Ticket,
+  context: readonly KbArticle[] = [],
+): CompletionRequest {
+  return {
+    system: REPLY_SYSTEM_PROMPT,
+    user: `${renderContext(context)}Ticket:\nSubject: ${ticket.subject}\nBody: ${ticket.body}\nReply:`,
+  };
+}
+
 /** Pulls a JSON value out of raw model text: a ```json fence (AC-V4) or the first {...} block. */
 export function extractJson(text: string): unknown {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);

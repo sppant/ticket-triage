@@ -43,6 +43,11 @@ export interface ModelProvider {
   /** Configured model name. */
   readonly model: string;
   complete(request: CompletionRequest): Promise<CompletionResult>;
+  /**
+   * Streams the answer as text pieces (AC-S6). Optional: a provider without it is called
+   * through `complete` and its whole answer is sent as one piece. Must stop when `signal` aborts.
+   */
+  stream?(request: CompletionRequest, signal?: AbortSignal): AsyncIterable<string>;
 }
 
 /** Response body of POST /triage (AC-A1). */
@@ -56,3 +61,13 @@ export interface TriageResponse extends ModelOutput {
   /** How the articles were found: embedding similarity, or keyword fallback (AC-K5). */
   retrieval: 'embedding' | 'keyword';
 }
+
+/** Events of `POST /triage/stream`, in the order they are sent (AC-S1). */
+export type StreamEvent =
+  | {
+      event: 'meta';
+      data: Pick<TriageResponse, 'provider' | 'model' | 'route_reason' | 'sources' | 'retrieval'>;
+    }
+  | { event: 'token'; data: { text: string } }
+  | { event: 'done'; data: { text: string; latency_ms: number; first_token_ms: number } }
+  | { event: 'error'; data: { message: string } };
