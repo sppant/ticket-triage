@@ -32,6 +32,7 @@ async function start(
   }
   const app = (await builder.compile()).createNestApplication();
   app.useWebSocketAdapter(createReviewWsAdapter(app));
+  app.useLogger(false);
   await app.listen(0);
   const { port } = app.getHttpServer().address() as AddressInfo;
   return { app, url: `http://127.0.0.1:${port}` };

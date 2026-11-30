@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace';
 import type { NodeSDK } from '@opentelemetry/sdk-node';
 import type { ModelProvider, StreamEvent } from '../contracts';
@@ -18,7 +19,12 @@ describe('TriageService.stream spans (AC-O5, AC-O7)', () => {
   afterAll(async () => {
     await sdk.shutdown();
   });
-  beforeEach(() => exporter.reset());
+  beforeEach(() => {
+    exporter.reset();
+    // The service logs a warning when a stream fails; keep test output quiet.
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
 
   function service(provider: ModelProvider): TriageService {
     const router = { decide: () => ({ provider, reason: 'test' }) } as unknown as Router;
