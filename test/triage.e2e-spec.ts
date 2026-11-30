@@ -3,6 +3,7 @@ import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
+import { createReviewWsAdapter } from '../src/review/ws-adapter';
 import { setupDocs } from '../src/docs';
 import { FAKE_PROVIDER } from '../src/triage/triage.module';
 import type { ModelProvider } from '../src/contracts';
@@ -12,6 +13,7 @@ async function createApp(override?: ModelProvider): Promise<INestApplication> {
   let builder = Test.createTestingModule({ imports: [AppModule] });
   if (override) builder = builder.overrideProvider(FAKE_PROVIDER).useValue(override);
   const app = (await builder.compile()).createNestApplication();
+  app.useWebSocketAdapter(createReviewWsAdapter(app));
   setupDocs(app);
   await app.init();
   return app;
@@ -163,6 +165,7 @@ describe('POST /triage (e2e, embedding retrieval)', () => {
       .overrideProvider(KnowledgeBase)
       .useValue(kb);
     const app = (await builder.compile()).createNestApplication();
+    app.useWebSocketAdapter(createReviewWsAdapter(app));
     await app.init();
     const res = await request(app.getHttpServer())
       .post('/triage')

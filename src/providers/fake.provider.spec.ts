@@ -47,3 +47,33 @@ describe('FakeProvider', () => {
     expect(JSON.parse(none.text).draft_reply).not.toContain('See:');
   });
 });
+
+describe('FakeProvider.stream (AC-S2)', () => {
+  const request = { system: 's', user: 'Ticket:\nSubject: Double charge\nBody: refund me\nReply:' };
+
+  async function collect(p: FakeProvider, signal?: AbortSignal): Promise<string[]> {
+    const out: string[] = [];
+    for await (const piece of p.stream(request, signal)) out.push(piece);
+    return out;
+  }
+
+  it('is deterministic and joins to the same reply as complete()', async () => {
+    const p = new FakeProvider();
+    const first = await collect(p);
+    expect(first.length).toBeGreaterThan(5);
+    expect(await collect(p)).toEqual(first);
+    const complete = JSON.parse((await p.complete(request)).text) as { draft_reply: string };
+    expect(first.join('')).toBe(complete.draft_reply);
+  });
+
+  it('stops when the signal aborts', async () => {
+    const controller = new AbortController();
+    const p = new FakeProvider({ streamDelayMs: 5 });
+    const out: string[] = [];
+    for await (const piece of p.stream(request, controller.signal)) {
+      out.push(piece);
+      if (out.length === 2) controller.abort();
+    }
+    expect(out).toHaveLength(2);
+  });
+});

@@ -2,6 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 const API_PORT = 3101;
 const WEB_PORT = 3100;
+const STORYBOOK_PORT = 6106;
 
 export default defineConfig({
   testDir: './e2e',
@@ -18,11 +19,15 @@ export default defineConfig({
       cwd: '..',
       env: {
         TRIAGE_PROVIDER: 'fake',
+        // A short pause between streamed words, so the tests can see the reply grow.
+        FAKE_STREAM_DELAY_MS: '120',
         PORT: String(API_PORT),
         CORS_ORIGIN: `http://localhost:${WEB_PORT}`,
       },
       url: `http://localhost:${API_PORT}/docs-json`,
-      reuseExistingServer: !process.env.CI,
+      // Always a fresh API: the review queue is in memory and the review tests change it, so a
+      // server left over from an earlier run would start them from the wrong state.
+      reuseExistingServer: false,
       timeout: 120_000,
     },
     {
@@ -32,6 +37,14 @@ export default defineConfig({
         NEXT_PUBLIC_API_URL: `http://localhost:${API_PORT}`,
       },
       url: `http://localhost:${WEB_PORT}`,
+      reuseExistingServer: !process.env.CI,
+      timeout: 180_000,
+    },
+    {
+      // Storybook, for the axe check of the review stories (e2e/a11y.spec.ts).
+      command: `npx storybook dev -p ${STORYBOOK_PORT} --ci --no-open`,
+      env: { STORYBOOK_DISABLE_TELEMETRY: '1' },
+      url: `http://localhost:${STORYBOOK_PORT}/index.json`,
       reuseExistingServer: !process.env.CI,
       timeout: 180_000,
     },

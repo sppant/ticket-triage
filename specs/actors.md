@@ -6,8 +6,9 @@
 | A2  | API client    | System | Another service that submits tickets over HTTP and consumes the structured result.            |
 | A3  | Evaluator     | Human  | Measures how well each available model labels tickets, and what it costs.                     |
 | A4  | Operator      | Human  | Needs to see what the service did (traces, logs) without ticket content leaking into them.    |
-| A5  | MCP client    | System | An LLM assistant that looks up similar example tickets through the Model Context Protocol.    |
+| A5  | MCP client    | System | An LLM assistant that searches the help-center articles and reads the audit log over MCP.     |
 | A6  | Maintainer    | Human  | Changes the code and relies on CI to catch regressions.                                       |
+| A7  | Reviewer      | Human  | Reads the AI's draft replies and approves, edits or rejects them, alongside another reviewer. |
 
 ## External systems
 

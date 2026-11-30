@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { createAuditClient, type AuditSource } from './audit-client';
 import { createKnowledgeBase } from '../src/retrieval/retrieval.module';
 import type { KnowledgeBase } from '../src/retrieval/retriever';
 
@@ -11,7 +12,7 @@ import type { KnowledgeBase } from '../src/retrieval/retriever';
  * stdout is the protocol channel. Never write to stdout from this package; diagnostics go to
  * stderr.
  */
-export function createServer(kb: KnowledgeBase): McpServer {
+export function createServer(kb: KnowledgeBase, audit?: AuditSource): McpServer {
   const server = new McpServer({ name: 'ticket-triage', version: '0.2.0' });
 
   server.registerTool(
@@ -37,13 +38,50 @@ export function createServer(kb: KnowledgeBase): McpServer {
     },
   );
 
+  server.registerTool(
+    'list_audit_events',
+    {
+      title: 'List audit events',
+      description:
+        'Lists the human decisions recorded by the live review desk (edit, approve, reject), newest first, ' +
+        'each with reviewer, ticket, time and the text before and after. Reads the running API; read-only.',
+      inputSchema: {
+        ticket_id: z.string().min(1).max(64).optional().describe('Only events of this ticket'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe('Most events to return (default 200)'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ ticket_id, limit }) => {
+      if (!audit) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: 'The audit log source is not configured.' }],
+        };
+      }
+      try {
+        const events = await audit.list({ ticketId: ticket_id, limit });
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ events }, null, 2) }] };
+      } catch (err) {
+        const text = err instanceof Error ? err.message : 'The audit log could not be read.';
+        return { isError: true, content: [{ type: 'text' as const, text }] };
+      }
+    },
+  );
+
   return server;
 }
 
 async function main(): Promise<void> {
   const kb = createKnowledgeBase(process.env);
   const ready = await kb.init();
-  await createServer(kb).connect(new StdioServerTransport());
+  const audit = createAuditClient(process.env.TRIAGE_API_URL ?? 'http://localhost:3001');
+  await createServer(kb, audit).connect(new StdioServerTransport());
   process.stderr.write(
     `ticket-triage MCP server ready (${kb.articles.length} articles, ${ready ? 'embedding' : 'keyword'} retrieval)\n`,
   );

@@ -48,3 +48,78 @@ describe('OllamaProvider', () => {
     expect((err as Error).message).not.toContain('SENTINEL');
   });
 });
+
+describe('OllamaProvider.stream (AC-S6)', () => {
+  const enc = new TextEncoder();
+  function streamOf(chunks: string[], onCancel?: () => void, keepOpen = false): Response {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          for (const chunk of chunks) c.enqueue(enc.encode(chunk));
+          if (!keepOpen) c.close();
+        },
+        cancel: onCancel,
+      }),
+    );
+  }
+  async function collect(it: AsyncIterable<string>): Promise<string[]> {
+    const out: string[] = [];
+    for await (const piece of it) out.push(piece);
+    return out;
+  }
+  const provider = () => new OllamaProvider({ baseUrl: 'http://x:1', model: 'm' });
+
+  it('sends stream: true without format json and yields each content piece', async () => {
+    const spy = mockFetch(() =>
+      Promise.resolve(
+        streamOf([
+          '{"message":{"content":"Hel"}}\n{"message":{"content":"lo"}}\n',
+          '{"message":{"content":""},"done":true}\n',
+        ]),
+      ),
+    );
+    expect(await collect(provider().stream(req))).toEqual(['Hel', 'lo']);
+    const body = JSON.parse((spy.mock.calls[0] as [string, RequestInit])[1].body as string);
+    expect(body).toMatchObject({ stream: true, options: { temperature: 0 } });
+    expect(body).not.toHaveProperty('format');
+  });
+
+  it('handles a JSON line split across network chunks and a missing final newline', async () => {
+    mockFetch(() =>
+      Promise.resolve(
+        streamOf(['{"message":{"con', 'tent":"Hi "}}\n{"message":{"content":"there"}}']),
+      ),
+    );
+    expect(await collect(provider().stream(req))).toEqual(['Hi ', 'there']);
+  });
+
+  it('throws without ticket text on HTTP errors, malformed lines and error lines', async () => {
+    mockFetch(() => Promise.resolve(new Response('SENTINEL-USER', { status: 500 })));
+    await expect(collect(provider().stream(req))).rejects.toThrow('HTTP 500');
+    jest.restoreAllMocks();
+    mockFetch(() => Promise.resolve(streamOf(['SENTINEL-USER not json\n'])));
+    const bad = await collect(provider().stream(req)).catch((e: Error) => e);
+    expect((bad as Error).message).toBe('Ollama returned a malformed stream');
+    jest.restoreAllMocks();
+    mockFetch(() => Promise.resolve(streamOf(['{"error":"SENTINEL-USER"}\n'])));
+    const err = await collect(provider().stream(req)).catch((e: Error) => e);
+    expect((err as Error).message).not.toContain('SENTINEL');
+  });
+
+  it('passes the abort signal to fetch and cancels the body reader when the consumer stops', async () => {
+    const cancel = jest.fn();
+    const spy = mockFetch(() =>
+      Promise.resolve(streamOf(['{"message":{"content":"a"}}\n'], cancel, true)),
+    );
+    const controller = new AbortController();
+    for await (const piece of provider().stream(req, controller.signal)) {
+      expect(piece).toBe('a');
+      break;
+    }
+    const init = (spy.mock.calls[0] as [string, RequestInit])[1];
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    controller.abort();
+    expect(init.signal?.aborted).toBe(true);
+    expect(cancel).toHaveBeenCalled();
+  });
+});
